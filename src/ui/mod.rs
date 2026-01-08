@@ -16,16 +16,20 @@ mod macos_ui {
     use std::os::raw::c_char;
     use std::os::raw::c_void;
     use std::sync::mpsc;
+    use tokio::sync::watch;
 
     use crate::display::ScreenRenderer;
-    use crate::network::{ClientCommand, ClientEvent, start_client_runtime};
+    use crate::network::{ClientCommand, ClientEvent, Server, start_client_runtime};
     use crate::protocol::ControlEvent;
     const IMAGE_SCALE_PROPORTIONALLY_UP_OR_DOWN: u64 = 3;
+    const BUTTON_TYPE_SWITCH: u64 = 3;
+    const CONTROL_STATE_ON: i32 = 1;
 
     struct UiState {
         address_field: id,
         connect_button: id,
         disconnect_button: id,
+        server_toggle: id,
         status_label: id,
         quality_label: id,
         quality_slider: id,
@@ -37,6 +41,8 @@ mod macos_ui {
         connected: bool,
         last_size: (u32, u32),
         last_quality: u32,
+        server_running: bool,
+        server_shutdown: Option<watch::Sender<bool>>,
     }
 
     extern "C" fn connect_clicked(this: &Object, _: Sel, _: id) {
@@ -71,6 +77,13 @@ mod macos_ui {
                 }));
             }
             state.last_quality = quality;
+        }
+    }
+
+    extern "C" fn server_toggle_changed(this: &Object, _: Sel, _: id) {
+        unsafe {
+            let state = get_state(this);
+            apply_server_toggle_state(state);
         }
     }
 
@@ -132,6 +145,7 @@ mod macos_ui {
             decl.add_method(sel!(connectClicked:), connect_clicked as extern "C" fn(&Object, Sel, id));
             decl.add_method(sel!(disconnectClicked:), disconnect_clicked as extern "C" fn(&Object, Sel, id));
             decl.add_method(sel!(qualityChanged:), quality_changed as extern "C" fn(&Object, Sel, id));
+            decl.add_method(sel!(serverToggleChanged:), server_toggle_changed as extern "C" fn(&Object, Sel, id));
             decl.add_method(sel!(pollEvents:), poll_events as extern "C" fn(&Object, Sel, id));
         }
         decl.register()
@@ -177,6 +191,56 @@ mod macos_ui {
 
     unsafe fn update_quality_label(state: &mut UiState, quality: u32) {
         set_label_text(state.quality_label, &format!("质量 {}%", quality));
+    }
+
+    unsafe fn apply_server_toggle_state(state: &mut UiState) {
+        let enabled = is_toggle_on(state.server_toggle);
+        if enabled && !state.server_running {
+            start_server_for_state(state);
+        } else if !enabled && state.server_running {
+            stop_server_for_state(state);
+        }
+    }
+
+    unsafe fn is_toggle_on(button: id) -> bool {
+        let state: i32 = msg_send![button, state];
+        state == CONTROL_STATE_ON
+    }
+
+    unsafe fn start_server_for_state(state: &mut UiState) {
+        let bind_addr = std::env::var("SELFTDESK_BIND")
+            .unwrap_or_else(|_| "0.0.0.0:9999".to_string());
+        let shutdown = start_server_in_background(bind_addr.clone());
+        state.server_shutdown = Some(shutdown);
+        state.server_running = true;
+        append_log(state, &format!("被控端服务已启动: {}", bind_addr));
+    }
+
+    unsafe fn stop_server_for_state(state: &mut UiState) {
+        if let Some(shutdown) = state.server_shutdown.take() {
+            let _ = shutdown.send(true);
+        }
+        state.server_running = false;
+        append_log(state, "被控端服务已停止");
+    }
+
+    fn start_server_in_background(bind_addr: String) -> watch::Sender<bool> {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Runtime::new() {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    eprintln!("SelftDesk server runtime error: {}", err);
+                    return;
+                }
+            };
+
+            let server = Server::new(&bind_addr);
+            if let Err(err) = runtime.block_on(server.start_with_shutdown(shutdown_rx)) {
+                eprintln!("SelftDesk server failed: {}", err);
+            }
+        });
+        shutdown_tx
     }
 
     unsafe fn get_text_field_string(field: id) -> String {
@@ -242,10 +306,22 @@ mod macos_ui {
             let _: () = msg_send![disconnect_title, release];
             content_view.addSubview_(disconnect_button);
 
+            let server_toggle: id = msg_send![class!(NSButton), alloc];
+            let server_toggle: id = msg_send![server_toggle, initWithFrame: NSRect::new(
+                NSPoint::new(600.0, 800.0 - top_bar_height + 10.0),
+                NSSize::new(120.0, 28.0),
+            )];
+            let _: () = msg_send![server_toggle, setButtonType: BUTTON_TYPE_SWITCH];
+            let server_title = NSString::alloc(nil).init_str("被控端");
+            let _: () = msg_send![server_toggle, setTitle: server_title];
+            let _: () = msg_send![server_title, release];
+            let _: () = msg_send![server_toggle, setState: CONTROL_STATE_ON];
+            content_view.addSubview_(server_toggle);
+
             let status_label: id = msg_send![class!(NSTextField), alloc];
             let status_label: id = msg_send![status_label, initWithFrame: NSRect::new(
-                NSPoint::new(600.0, 800.0 - top_bar_height + 12.0),
-                NSSize::new(200.0, 24.0),
+                NSPoint::new(720.0, 800.0 - top_bar_height + 12.0),
+                NSSize::new(100.0, 24.0),
             )];
             let _: () = msg_send![status_label, setBezeled: false];
             let _: () = msg_send![status_label, setEditable: false];
@@ -309,6 +385,7 @@ mod macos_ui {
                 address_field,
                 connect_button,
                 disconnect_button,
+                server_toggle,
                 status_label,
                 quality_label,
                 quality_slider,
@@ -320,6 +397,8 @@ mod macos_ui {
                 connected: false,
                 last_size: (0, 0),
                 last_quality: 0,
+                server_running: false,
+                server_shutdown: None,
             });
 
             let delegate_class = register_delegate_class();
@@ -331,10 +410,13 @@ mod macos_ui {
             connect_button.setAction_(sel!(connectClicked:));
             disconnect_button.setTarget_(delegate);
             disconnect_button.setAction_(sel!(disconnectClicked:));
+            let _: () = msg_send![server_toggle, setTarget: delegate];
+            let _: () = msg_send![server_toggle, setAction: sel!(serverToggleChanged:)];
             let _: () = msg_send![quality_slider, setTarget: delegate];
             let _: () = msg_send![quality_slider, setAction: sel!(qualityChanged:)];
 
             update_button_state(&mut state);
+            apply_server_toggle_state(&mut state);
 
             let _: () = msg_send![class!(NSTimer), scheduledTimerWithTimeInterval:0.1
                 target:delegate
